@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import { access, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -21,6 +21,8 @@ import {
   assertCodexRuntimeFilesPresent,
   captureCodexRuntimeFiles,
   codexRuntimeFilesChanged,
+  codexRuntimeFilesMissing,
+  isWindowsDesktopManagedCodexCliUpgrade,
   type CodexRuntimeFile,
 } from "./codex-runtime/backend-files.js";
 
@@ -114,6 +116,13 @@ export async function prepareLocalCodex(input: {
     (await resolveOfficialCodexExecutable(startup.stockCodexPath, input.environment)) ?? "";
   const desktopStartups = new Map<AbortSignal, NativeStartup>();
   const nextStartup = () => [...desktopStartups.values()].at(-1) ?? startup;
+  const effectiveStartup = () => {
+    const next = nextStartup();
+    // An older attachment can outlive a failed first launch and its subsequent recovery.
+    return input.remoteControl && next !== startup
+      ? withDesktopContext(startup, next.environment)
+      : next;
+  };
   let startupQueue = Promise.resolve();
   let running: NativeStartup | undefined;
   let startupConfigured = false;
@@ -125,16 +134,13 @@ export async function prepareLocalCodex(input: {
     recovery: {},
     shouldReplaceIdleBackend: () =>
       running !== undefined &&
-      ((input.deferStart && desktopContextChanged(running, nextStartup())) ||
+      ((input.deferStart &&
+        (running.stockCodexPath !== effectiveStartup().stockCodexPath ||
+          desktopContextChanged(running, effectiveStartup()))) ||
         codexRuntimeFilesChanged(backendFiles)),
     createBackend: () => {
       try {
-        const next = nextStartup();
-        // An older attachment can outlive a failed first launch and its subsequent recovery.
-        const configuration =
-          input.remoteControl && next !== startup
-            ? withDesktopContext(startup, next.environment)
-            : next;
+        const configuration = effectiveStartup();
         if (!configuration.stockCodexPath) throw new Error("Official Codex is unavailable");
         backendFiles = captureCodexRuntimeFiles(configuration.stockCodexPath);
         running = configuration;
@@ -190,6 +196,19 @@ export async function prepareLocalCodex(input: {
   });
   const remoteInvocationFixed = () =>
     input.remoteControl && (startupConfigured || scope.owner.hasStartedSuccessfully);
+  const shouldReplacePinnedRemoteExecutable = (candidate: string): boolean => {
+    if (!input.remoteControl || scope.owner.hasActiveWork) return false;
+    if (!scope.owner.running && startupConfigured) return false;
+    if (!candidate || candidate === startup.stockCodexPath) return false;
+    if (!existsSync(candidate)) return false;
+    const pinnedFilesMissing =
+      (backendFiles.length > 0 && codexRuntimeFilesMissing(backendFiles)) ||
+      (startup.stockCodexPath !== "" && !existsSync(startup.stockCodexPath));
+    return (
+      pinnedFilesMissing ||
+      isWindowsDesktopManagedCodexCliUpgrade(startup.stockCodexPath, candidate)
+    );
+  };
 
   async function applyStartup(configuration: NativeStartup, attachment: AbortSignal) {
     if (!input.deferStart || scope.closed || attachment.aborted) return;
@@ -203,6 +222,18 @@ export async function prepareLocalCodex(input: {
       if (!remoteInvocationFixed()) {
         if (!stockCodexPath) throw new Error("Official Codex executable is a shim or proxy");
         next = { ...configuration, stockCodexPath, arguments: [...configuration.arguments] };
+      }
+    } else if (
+      configuration.stockCodexPath &&
+      shouldReplacePinnedRemoteExecutable(configuration.stockCodexPath)
+    ) {
+      const stockCodexPath = await resolveOfficialCodexExecutable(
+        configuration.stockCodexPath,
+        configuration.environment,
+      );
+      if (scope.closed || attachment.aborted) return;
+      if (stockCodexPath && shouldReplacePinnedRemoteExecutable(stockCodexPath)) {
+        next = { ...next, stockCodexPath };
       }
     }
     if (input.remoteControl) {

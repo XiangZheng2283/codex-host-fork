@@ -138,7 +138,10 @@ pub use process::{
     terminate_process_by_id,
 };
 #[cfg(target_os = "windows")]
-pub use process::{desktop_process_ids, desktop_root_process_ids, process_started_at_micros};
+pub use process::{
+    desktop_process_ids, desktop_root_process_ids, has_outdated_windows_store_desktop,
+    matches_windows_desktop_executable, process_started_at_micros,
+};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use process::{
     desktop_process_tree, desktop_root_snapshots_for_installation, process_snapshots,

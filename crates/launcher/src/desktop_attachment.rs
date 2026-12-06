@@ -104,6 +104,17 @@ pub(super) fn acquire_launcher_ownership(
             read_descriptor(&descriptor_path).ok().flatten()
         };
         if let Some(descriptor) = &descriptor {
+            #[cfg(target_os = "windows")]
+            if codexhost_platform::has_outdated_windows_store_desktop(_installation)?
+                && stop_outdated_managed_desktop(descriptor)?
+            {
+                if let Some(guard) = try_acquire_launcher_guard(&guard_path)? {
+                    return Ok(LauncherOwnership::Acquired(guard));
+                }
+            } else if try_activate_until(descriptor, deadline)? {
+                return Ok(LauncherOwnership::Attached);
+            }
+            #[cfg(not(target_os = "windows"))]
             if try_activate_until(descriptor, deadline)? {
                 return Ok(LauncherOwnership::Attached);
             }
@@ -520,6 +531,33 @@ fn try_activate_until(
         descriptor,
         remaining.min(Duration::from_secs(10)),
     )
+}
+
+#[cfg(target_os = "windows")]
+fn stop_outdated_managed_desktop(descriptor: &RuntimeDescriptor) -> Result<bool, Box<dyn Error>> {
+    let Some(data) = crate::startup_record::data_directory() else {
+        return Ok(false);
+    };
+    let Some(controller) = recorded_controller(&data)? else {
+        return Ok(false);
+    };
+    let Ok(launcher) = codexhost_platform::process_snapshot(descriptor.launcher_pid) else {
+        return Ok(false);
+    };
+    if controller.parent_id != launcher.id
+        || controller.started_at_micros < launcher.started_at_micros
+    {
+        return Ok(false);
+    }
+    let expected = env::current_exe()?.canonicalize()?;
+    if !recorded_launcher_is_current::<()>(Ok(launcher.executable.clone()), &expected) {
+        return Ok(false);
+    }
+    crate::startup_trace(
+        "stopping managed Desktop from an older Store version before launching the updated installation",
+    );
+    stop_controller(&launcher, &controller, Duration::from_secs(10))?;
+    Ok(true)
 }
 
 #[cfg(target_os = "windows")]

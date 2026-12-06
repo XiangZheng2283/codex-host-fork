@@ -586,6 +586,127 @@ describe("local Codex read-only identity startup", () => {
     },
   );
 
+  it("replaces a pinned Remote Control executable after its files are removed when idle or crashed", async () => {
+    const oldFiles = await runtimeFiles("remote-old");
+    const newFiles = await runtimeFiles("remote-new");
+    const first = nativeFixture();
+    const directory = await mkdtemp(path.join(os.tmpdir(), "codexhost-remote-removed-"));
+    temporaryDirectories.add(directory);
+    const local = await prepareLocalCodex({
+      stockCodexPath: oldFiles.executable,
+      arguments: ["app-server"],
+      environment: { CODEX_HOME: path.join(directory, "home") },
+      diagnosticOutput: new PassThrough(),
+      deferStart: true,
+      remoteControl: true,
+    });
+    prepared.add(local);
+    await local.officialRuntimeScope.start();
+
+    await rm(oldFiles.executable);
+    first.crash();
+    await vi.waitFor(() => expect(local.officialRuntimeScope.gate.phase).toBe("unavailable"));
+
+    nativeFixture();
+    await configureStartup(local, {
+      stockCodexPath: newFiles.executable,
+      arguments: ["-c", "features.code_mode_host=true", "app-server"],
+      environment: { CODEX_APP_TOOLS_PIPE_PATH: "new-pipe" },
+    });
+    await local.officialRuntimeScope.start();
+    expect(createOwnedLoopbackBackend).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        stockCodexPath: newFiles.executable,
+        arguments: ["app-server"],
+      }),
+    );
+  });
+
+  it("preserves active work and rejects removed files under Remote Control", async () => {
+    const oldFiles = await runtimeFiles("remote-active-old");
+    const newFiles = await runtimeFiles("remote-active-new");
+    const first = nativeFixture();
+    const directory = await mkdtemp(path.join(os.tmpdir(), "codexhost-remote-active-"));
+    temporaryDirectories.add(directory);
+    const local = await prepareLocalCodex({
+      stockCodexPath: oldFiles.executable,
+      arguments: ["app-server"],
+      environment: { CODEX_HOME: path.join(directory, "home") },
+      diagnosticOutput: new PassThrough(),
+      deferStart: true,
+      remoteControl: true,
+    });
+    prepared.add(local);
+    await local.officialRuntimeScope.start();
+    first.notify({
+      method: "turn/started",
+      params: { threadId: "active", turn: { id: "turn", status: "inProgress" } },
+    });
+    await vi.waitFor(() => expect(local.officialRuntimeScope.owner.hasActiveWork).toBe(true));
+
+    await rm(oldFiles.executable);
+    await expect(
+      configureStartup(local, {
+        stockCodexPath: newFiles.executable,
+        arguments: ["app-server"],
+        environment: {},
+      }),
+    ).rejects.toThrow(CodexRuntimeFilesRemovedError);
+    expect(first.stop).not.toHaveBeenCalled();
+  });
+
+  it("replaces an idle pinned Remote Control backend across Windows Store CLI version directories", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "codexhost-winapps-"));
+    temporaryDirectories.add(root);
+    const oldDir = path.join(
+      root,
+      "WindowsApps",
+      "OpenAI.Codex_26.1.0.0_x64__abc",
+      "app",
+      "resources",
+    );
+    const newDir = path.join(
+      root,
+      "WindowsApps",
+      "OpenAI.Codex_26.2.0.0_x64__abc",
+      "app",
+      "resources",
+    );
+    await mkdir(oldDir, { recursive: true });
+    await mkdir(newDir, { recursive: true });
+    const oldCli = path.join(oldDir, "codex.exe");
+    const newCli = path.join(newDir, "codex.exe");
+    await writeFile(oldCli, "old-cli");
+    await writeFile(newCli, "new-cli");
+
+    const first = nativeFixture();
+    const local = await prepareLocalCodex({
+      stockCodexPath: oldCli,
+      arguments: ["app-server"],
+      environment: { CODEX_HOME: path.join(root, "home") },
+      diagnosticOutput: new PassThrough(),
+      deferStart: true,
+      remoteControl: true,
+    });
+    prepared.add(local);
+    await local.officialRuntimeScope.start();
+
+    nativeFixture();
+    await configureStartup(local, {
+      stockCodexPath: newCli,
+      arguments: ["-c", "features.code_mode_host=true", "app-server"],
+      environment: {},
+    });
+    expect(first.stop).toHaveBeenCalledOnce();
+    await local.officialRuntimeScope.start();
+    expect(createOwnedLoopbackBackend).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        stockCodexPath: newCli,
+        arguments: ["app-server"],
+      }),
+    );
+  });
+
   it("uses Desktop arguments even when a request starts before idle retirement returns", async () => {
     const first = nativeFixture();
     const local = await startLocal(true);

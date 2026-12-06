@@ -9,6 +9,8 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(any(target_os = "windows", test))]
+use codexhost_platform::PlatformError;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use codexhost_platform::discover_desktop_managed_codex_cli;
 use codexhost_platform::{
@@ -871,6 +873,38 @@ fn child_command(
     Ok(command)
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_windows_desktop_managed_codex_cli_path(path: &Path) -> bool {
+    let normalized = path
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    (normalized.contains(r"\windowsapps\openai.codex_")
+        && normalized.ends_with(r"\app\resources\codex.exe"))
+        || (normalized.contains(r"\openai\codex\bin\") && normalized.ends_with(r"\codex.exe"))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn resolve_configured_windows_stock_codex_path(
+    current_executable: &Path,
+    configured: &Path,
+    discover: impl FnOnce() -> Result<PathBuf, PlatformError>,
+) -> Result<PathBuf, PlatformError> {
+    match validate_proxy_target(current_executable, configured) {
+        Ok(valid) => Ok(valid),
+        Err(error @ PlatformError::NotFound(_))
+            if is_windows_desktop_managed_codex_cli_path(configured) =>
+        {
+            match discover() {
+                Ok(discovered) => validate_proxy_target(current_executable, &discovered),
+                Err(_) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Resolve the official CLI for both the launcher-managed process tree and
 /// Desktop helpers that persist only the standard `CODEX_CLI_PATH`
 /// override.
@@ -885,7 +919,19 @@ fn resolve_stock_codex_path(
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = arguments;
     let stock_codex_path = match env::var_os(STOCK_CODEX_PATH_ENV) {
-        Some(configured) => PathBuf::from(configured),
+        Some(configured) => {
+            let configured = PathBuf::from(configured);
+            #[cfg(target_os = "windows")]
+            {
+                return Ok(resolve_configured_windows_stock_codex_path(
+                    current_executable,
+                    &configured,
+                    discover_desktop_managed_codex_cli,
+                )?);
+            }
+            #[cfg(not(target_os = "windows"))]
+            configured
+        }
         None => {
             #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             return Err(format!("{STOCK_CODEX_PATH_ENV} is required").into());
@@ -1523,5 +1569,54 @@ mod tests {
         observe_sigterm(&signals);
         child.force_terminate().expect("terminate child");
         let _ = child.wait().expect("wait for child");
+    }
+
+    #[test]
+    fn rediscovers_only_missing_windows_desktop_managed_stock_cli_paths() {
+        use std::fs;
+        use std::path::Path;
+
+        let directory = std::env::temp_dir().join(format!(
+            "codexhost-shim-win-rediscover-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("create temp dir");
+        let shim = directory.join("codexhost-shim.exe");
+        let discovered = directory.join("new-codex.exe");
+        fs::write(&shim, b"shim").expect("write shim");
+        fs::write(&discovered, b"codex").expect("write discovered codex");
+
+        let stale_store = Path::new(
+            r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1.0.0_x64__abc\app\resources\codex.exe",
+        );
+        let resolved =
+            super::resolve_configured_windows_stock_codex_path(&shim, stale_store, || {
+                Ok(discovered.clone())
+            })
+            .expect("rediscover updated Windows Store CLI");
+        assert_eq!(resolved, discovered.canonicalize().unwrap());
+
+        let stale_cache =
+            Path::new(r"C:\Users\alice\AppData\Local\OpenAI\Codex\bin\old-hash\codex.exe");
+        let resolved_cache =
+            super::resolve_configured_windows_stock_codex_path(&shim, stale_cache, || {
+                Ok(discovered.clone())
+            })
+            .expect("rediscover updated Desktop cache CLI");
+        assert_eq!(resolved_cache, discovered.canonicalize().unwrap());
+
+        let unrelated_missing = directory.join("missing-codex.exe");
+        let mut discovery_called = false;
+        let error =
+            super::resolve_configured_windows_stock_codex_path(&shim, &unrelated_missing, || {
+                discovery_called = true;
+                Ok(discovered.clone())
+            })
+            .expect_err("unrelated missing CLI must not trigger discovery");
+        assert!(!discovery_called);
+        assert!(error.to_string().contains("does not exist"));
+
+        let _ = fs::remove_dir_all(&directory);
     }
 }

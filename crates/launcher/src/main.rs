@@ -1434,19 +1434,10 @@ fn npm_update_runtime_environment(
 }
 
 #[cfg(target_os = "windows")]
-fn windows_executable_key(path: &Path) -> String {
-    node_entrypoint_path(path)
-        .to_string_lossy()
-        .replace('/', "\\")
-        .to_lowercase()
-}
-
-#[cfg(target_os = "windows")]
 fn force_stop_external_desktop(
     installation: &DesktopInstallation,
     timeout: Duration,
 ) -> Result<(), Box<dyn Error>> {
-    let expected = windows_executable_key(&installation.desktop_executable);
     let started = Instant::now();
     let mut last_termination_error: Option<String> = None;
     loop {
@@ -1460,7 +1451,7 @@ fn force_stop_external_desktop(
                 Err(_) if !process_exists(*process_id) => continue,
                 Err(error) => return Err(error.into()),
             };
-            if windows_executable_key(&executable) != expected {
+            if !codexhost_platform::matches_windows_desktop_executable(installation, &executable) {
                 return Err(format!(
                     "refusing to terminate Codex PID {process_id} because its executable identity changed"
                 )

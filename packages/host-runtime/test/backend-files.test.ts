@@ -7,6 +7,7 @@ import {
   captureCodexRuntimeFiles,
   codexRuntimeFilesChanged,
   CodexRuntimeFilesRemovedError,
+  isWindowsDesktopManagedCodexCliUpgrade,
 } from "../src/codex-runtime/backend-files.js";
 
 it.skipIf(process.platform === "win32")(
@@ -38,3 +39,19 @@ it.skipIf(process.platform === "win32")(
     }
   },
 );
+
+it("recognizes Windows Desktop-managed CLI upgrades across Store versions and cache cohorts", () => {
+  const storeOld =
+    "\\\\?\\C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.1.0.0_x64__abc\\app\\resources\\codex.exe";
+  const storeNew =
+    "C:\\Program Files\\WindowsApps\\OpenAI.Codex_26.2.0.0_x64__abc\\app\\resources\\codex.exe";
+  const cacheOld = "C:\\Users\\alice\\AppData\\Local\\OpenAI\\Codex\\bin\\old\\codex.exe";
+
+  expect(isWindowsDesktopManagedCodexCliUpgrade(storeOld, storeNew)).toBe(true);
+  expect(isWindowsDesktopManagedCodexCliUpgrade(cacheOld, storeNew)).toBe(true);
+  expect(isWindowsDesktopManagedCodexCliUpgrade(storeOld, storeOld.slice(4))).toBe(false);
+  expect(isWindowsDesktopManagedCodexCliUpgrade("/synthetic/remote-codex", storeNew)).toBe(false);
+  expect(isWindowsDesktopManagedCodexCliUpgrade(storeOld, "C:\\custom\\tools\\codex.exe")).toBe(
+    false,
+  );
+});

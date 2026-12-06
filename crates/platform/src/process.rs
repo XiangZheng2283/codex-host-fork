@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "windows", test))]
+use super::DesktopIdentity;
 use super::{DesktopInstallation, PlatformError};
 #[cfg(target_os = "windows")]
 use super::{node_entrypoint_path, windows_process};
@@ -1246,9 +1248,90 @@ pub fn desktop_process_ids() -> Result<Vec<u32>, PlatformError> {
     Ok(matches)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn is_windows_store_desktop_path(key: &str) -> bool {
     key.contains("\\windowsapps\\openai.codex_") && key.ends_with("\\app\\chatgpt.exe")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn is_windows_store_installation(installation: &DesktopInstallation, expected_key: &str) -> bool {
+    matches!(
+        installation.identity,
+        DesktopIdentity::WindowsPackage {
+            appx_activation: Some(_),
+            ..
+        }
+    ) && is_windows_store_desktop_path(expected_key)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn matches_installation_windows_key(
+    installation: &DesktopInstallation,
+    expected_key: &str,
+    candidate_key: &str,
+) -> bool {
+    candidate_key == expected_key
+        || (is_windows_store_installation(installation, expected_key)
+            && is_windows_store_desktop_path(candidate_key))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn classify_outdated_windows_store_desktop<'a>(
+    installation: &DesktopInstallation,
+    expected_key: &str,
+    running_keys: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    if !is_windows_store_installation(installation, expected_key) {
+        return false;
+    }
+    let mut saw_outdated = false;
+    for key in running_keys {
+        if key == expected_key {
+            return false;
+        }
+        if is_windows_store_desktop_path(key) {
+            saw_outdated = true;
+        }
+    }
+    saw_outdated
+}
+
+#[cfg(target_os = "windows")]
+pub fn matches_windows_desktop_executable(
+    installation: &DesktopInstallation,
+    executable: &Path,
+) -> bool {
+    let expected = windows_executable_key(&installation.desktop_executable);
+    let candidate = windows_executable_key(executable);
+    matches_installation_windows_key(installation, &expected, &candidate)
+}
+
+#[cfg(target_os = "windows")]
+pub fn has_outdated_windows_store_desktop(
+    installation: &DesktopInstallation,
+) -> Result<bool, PlatformError> {
+    let expected = windows_executable_key(&installation.desktop_executable);
+    if !is_windows_store_installation(installation, &expected) {
+        return Ok(false);
+    }
+    let keys = windows_process::process_entries()?
+        .into_iter()
+        .filter_map(|process| {
+            if !process.has_executable_name("ChatGPT.exe")
+                || windows_process::process_has_exited(process.id)
+            {
+                return None;
+            }
+            windows_process::process_image_path(process.id)
+                .ok()
+                .map(|path| windows_executable_key(&path))
+        })
+        .collect::<Vec<_>>();
+    Ok(classify_outdated_windows_store_desktop(
+        installation,
+        &expected,
+        keys.iter().map(String::as_str),
+    ))
 }
 
 #[cfg(target_os = "windows")]
@@ -1304,12 +1387,11 @@ pub fn desktop_root_process_ids() -> Result<Vec<u32>, PlatformError> {
 pub fn desktop_process_ids_for_installation(
     installation: &DesktopInstallation,
 ) -> Result<Vec<u32>, PlatformError> {
-    let expected = windows_executable_key(&installation.desktop_executable);
     Ok(windows_process::process_entries()?
         .into_iter()
         .filter(|process| {
             windows_process::process_image_path(process.id)
-                .is_ok_and(|path| windows_executable_key(&path) == expected)
+                .is_ok_and(|path| matches_windows_desktop_executable(installation, &path))
                 && !windows_process::process_has_exited(process.id)
         })
         .map(|process| process.id)
@@ -1524,6 +1606,118 @@ pub fn force_stop_desktop(
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 pub fn process_exists(_process_id: u32) -> bool {
     false
+}
+
+#[cfg(test)]
+mod windows_store_matching_tests {
+    use std::path::PathBuf;
+
+    use crate::{DesktopIdentity, DesktopInstallation, WindowsAppxActivationIdentity};
+
+    use super::{classify_outdated_windows_store_desktop, matches_installation_windows_key};
+
+    fn windows_fixture(executable: &str, appx_activation: bool) -> DesktopInstallation {
+        DesktopInstallation {
+            identity: DesktopIdentity::WindowsPackage {
+                package_name: "OpenAI.Codex".into(),
+                package_family_name: "OpenAI.Codex_abc".into(),
+                appx_activation: appx_activation.then(|| WindowsAppxActivationIdentity {
+                    package_full_name: "OpenAI.Codex_26.2.0.0_x64__abc".into(),
+                    app_user_model_id: "OpenAI.Codex_abc!App".into(),
+                }),
+            },
+            version: "26.2.0.0".into(),
+            build: "26.2.0.0".into(),
+            asar_integrity: String::new(),
+            install_root: PathBuf::from(
+                r"C:\Program Files\WindowsApps\OpenAI.Codex_26.2.0.0_x64__abc",
+            ),
+            desktop_launcher: PathBuf::from(executable),
+            desktop_executable: PathBuf::from(executable),
+            packaged_codex_cli: PathBuf::from(
+                r"C:\Program Files\WindowsApps\OpenAI.Codex_26.2.0.0_x64__abc\app\resources\codex.exe",
+            ),
+            executable_codex_cli: PathBuf::from(
+                r"C:\Program Files\WindowsApps\OpenAI.Codex_26.2.0.0_x64__abc\app\resources\codex.exe",
+            ),
+        }
+    }
+
+    #[test]
+    fn store_installation_matches_previous_store_versions_but_portable_stays_exact() {
+        let store_new =
+            r"c:\program files\windowsapps\openai.codex_26.2.0.0_x64__abc\app\chatgpt.exe";
+        let store_old =
+            r"c:\program files\windowsapps\openai.codex_26.1.0.0_x64__abc\app\chatgpt.exe";
+        let portable = r"c:\portable\codex\app\chatgpt.exe";
+
+        let store_install = windows_fixture(store_new, true);
+        assert!(matches_installation_windows_key(
+            &store_install,
+            store_new,
+            store_new
+        ));
+        assert!(matches_installation_windows_key(
+            &store_install,
+            store_new,
+            store_old
+        ));
+        assert!(!matches_installation_windows_key(
+            &store_install,
+            store_new,
+            portable
+        ));
+
+        let portable_install = windows_fixture(portable, false);
+        assert!(matches_installation_windows_key(
+            &portable_install,
+            portable,
+            portable
+        ));
+        assert!(!matches_installation_windows_key(
+            &portable_install,
+            portable,
+            store_old
+        ));
+    }
+
+    #[test]
+    fn classifies_outdated_windows_store_desktop_only_when_only_older_store_version_runs() {
+        let store_new =
+            r"c:\program files\windowsapps\openai.codex_26.2.0.0_x64__abc\app\chatgpt.exe";
+        let store_old =
+            r"c:\program files\windowsapps\openai.codex_26.1.0.0_x64__abc\app\chatgpt.exe";
+        let portable = r"c:\portable\codex\app\chatgpt.exe";
+
+        let store_install = windows_fixture(store_new, true);
+        assert!(classify_outdated_windows_store_desktop(
+            &store_install,
+            store_new,
+            [store_old]
+        ));
+        assert!(!classify_outdated_windows_store_desktop(
+            &store_install,
+            store_new,
+            [store_new]
+        ));
+        assert!(!classify_outdated_windows_store_desktop(
+            &store_install,
+            store_new,
+            [store_old, store_new]
+        ));
+        assert!(!classify_outdated_windows_store_desktop(
+            &store_install,
+            store_new,
+            [portable]
+        ));
+
+        let portable_install = windows_fixture(portable, false);
+        assert!(!classify_outdated_windows_store_desktop(
+            &portable_install,
+            portable,
+            [store_old]
+        ));
+    }
 }
 
 #[cfg(all(test, target_os = "windows"))]

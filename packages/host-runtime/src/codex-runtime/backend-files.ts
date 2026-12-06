@@ -38,8 +38,38 @@ export function captureCodexRuntimeFiles(executable: string): CodexRuntimeFile[]
   return files.map(runtimeFileIdentity).filter((file) => file !== undefined);
 }
 
+export function codexRuntimeFilesMissing(files: readonly CodexRuntimeFile[]): boolean {
+  return files.some((file) => !existsSync(file.path));
+}
+
 export function assertCodexRuntimeFilesPresent(files: readonly CodexRuntimeFile[]): void {
-  if (files.some((file) => !existsSync(file.path))) throw new CodexRuntimeFilesRemovedError();
+  if (codexRuntimeFilesMissing(files)) throw new CodexRuntimeFilesRemovedError();
+}
+
+function normalizeWindowsRuntimePath(filePath: string): string {
+  return filePath
+    .replace(/^\\\\\?\\/, "")
+    .replaceAll("/", "\\")
+    .toLowerCase();
+}
+
+function isWindowsDesktopManagedCodexCliPath(filePath: string): boolean {
+  const normalized = normalizeWindowsRuntimePath(filePath);
+  return (
+    (normalized.includes("\\windowsapps\\openai.codex_") &&
+      normalized.endsWith("\\app\\resources\\codex.exe")) ||
+    (normalized.includes("\\openai\\codex\\bin\\") && normalized.endsWith("\\codex.exe"))
+  );
+}
+
+/** True when both paths are Windows Codex Desktop-managed CLIs from different versions/cohorts. */
+export function isWindowsDesktopManagedCodexCliUpgrade(
+  currentPath: string,
+  nextPath: string,
+): boolean {
+  if (!isWindowsDesktopManagedCodexCliPath(currentPath)) return false;
+  if (!isWindowsDesktopManagedCodexCliPath(nextPath)) return false;
+  return normalizeWindowsRuntimePath(currentPath) !== normalizeWindowsRuntimePath(nextPath);
 }
 
 export function codexRuntimeFilesChanged(files: readonly CodexRuntimeFile[]): boolean {
